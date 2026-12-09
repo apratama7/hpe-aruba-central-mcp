@@ -1,0 +1,12 @@
+# local environments, caches and backups: never publish
+.venv/
+__pycache__/
+*.pyc
+*.bak*
+*.env
+.DS_Store
+# runtime state (audit log, stream database, subscriber id) lives in ~/.aruba-central-mcp, not here
+*.db
+*.db-wal
+*.db-shm
+*.jsonl

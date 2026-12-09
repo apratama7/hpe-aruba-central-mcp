@@ -1,0 +1,7 @@
+mcp>=1.9
+httpx>=0.27
+truststore>=0.9
+# Streaming API (collector.py): official protobuf definitions from the pycentral v2 SDK (pre-release)
+pycentral>=2.0a25
+websocket-client>=1.8
+protobuf>=5

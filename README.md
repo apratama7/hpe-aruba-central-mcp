@@ -1,15 +1,27 @@
-# Aruba Central MCP Server
+# HPE Networking MCP
+
+MCP servers for HPE Networking platforms: Aruba Central and Apstra.
 
 > **Disclaimer**
 > This is an independent, personal project. It is not an HPE product and is not
 > developed, endorsed, or supported by Hewlett Packard Enterprise. Use it at your
 > own risk, and test it in a lab workspace before pointing it at production.
-> HPE, Aruba, and HPE Aruba Networking Central are trademarks of Hewlett Packard
-> Enterprise and are used here only to describe compatibility.
+> HPE, Aruba, HPE Aruba Networking Central, Juniper and Apstra are trademarks of
+> Hewlett Packard Enterprise and/or its affiliates and are used here only to describe
+> compatibility.
 
-An MCP server for **HPE Aruba Networking Central (New Central on HPE GreenLake)**. It exposes the Central REST API
-as MCP tools so Claude (Claude Desktop, Claude Code or any MCP client) can query sites, devices, clients, alerts and
-events, troubleshoot with real-time stream data, and change configuration through an approval flow.
+Two MCP servers in one repository, with the same write guardrails:
+
+- **`server.py`** for **HPE Aruba Networking Central (New Central on HPE GreenLake)**: campus and branch (most of this
+  README).
+- **`apstra_server.py`** for **Juniper Apstra** data center fabrics: see [*Apstra*](#apstra-data-center-fabrics).
+
+They are separate servers on purpose: separate credentials, separate write switches and pins, and each can run where
+its platform is reachable. Claude can use both in one conversation.
+
+The Central server exposes the Central REST API as MCP tools so Claude (Claude Desktop, Claude Code or any MCP client)
+can query sites, devices, clients, alerts and events, troubleshoot with real-time stream data, and change
+configuration through an approval flow.
 
 - **Monitoring tools are read-only** (HTTP GET) and run on a **Foundation** license.
 - **Configuration changes** for **every New Central profile** on access / aggregation / core switches, APs and
@@ -81,13 +93,16 @@ monitoring (read-only role) and for change windows (write role), and enable writ
 ## Quick setup (macOS)
 
 ```bash
-cd aruba-central-mcp
+cd hpe-networking-mcp
 ```
 ```bash
 bash setup.sh          # install + self-test + register with Claude Desktop (mock mode)
 ```
 ```bash
 bash setup.sh --live   # same, with real Central credentials (asked interactively)
+```
+```bash
+bash setup.sh apstra --live   # the Apstra server (see Apstra below); "all --live" sets up both
 ```
 
 The script creates a virtualenv, runs the self-test and adds an `aruba-central` entry to
@@ -99,7 +114,7 @@ Then quit Claude Desktop (Cmd+Q) and open it again.
 From PowerShell in the project folder:
 
 ```powershell
-cd aruba-central-mcp
+cd hpe-networking-mcp
 ```
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\setup.ps1          # install + self-test + register (mock mode)
@@ -121,7 +136,7 @@ The manual steps below are only needed without `setup.sh` / `setup.ps1`.
 Requires Python 3.10+.
 
 ```bash
-cd aruba-central-mcp
+cd hpe-networking-mcp
 python3 -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
@@ -144,8 +159,8 @@ Open **Settings → Developer → Edit Config** and add (adjust the paths):
 {
   "mcpServers": {
     "aruba-central": {
-      "command": "/Users/you/aruba-central-mcp/.venv/bin/python",
-      "args": ["/Users/you/aruba-central-mcp/server.py"],
+      "command": "/Users/you/hpe-networking-mcp/.venv/bin/python",
+      "args": ["/Users/you/hpe-networking-mcp/server.py"],
       "env": {
         "CENTRAL_BASE_URL": "https://in1.api.central.arubanetworks.com",
         "CENTRAL_CLIENT_ID": "xxxxxxxx",
@@ -161,8 +176,8 @@ Open **Settings → Developer → Edit Config** and add (adjust the paths):
 {
   "mcpServers": {
     "aruba-central": {
-      "command": "C:\\Users\\you\\aruba-central-mcp\\.venv\\Scripts\\python.exe",
-      "args": ["C:\\Users\\you\\aruba-central-mcp\\server.py"],
+      "command": "C:\\Users\\you\\hpe-networking-mcp\\.venv\\Scripts\\python.exe",
+      "args": ["C:\\Users\\you\\hpe-networking-mcp\\server.py"],
       "env": {
         "CENTRAL_BASE_URL": "https://in1.api.central.arubanetworks.com",
         "CENTRAL_CLIENT_ID": "xxxxxxxx",
@@ -358,8 +373,8 @@ The model is the same as [pycentral](https://github.com/aruba/pycentral): New Ce
 With `approve.py`, Claude tells you the command when you ask it to apply:
 
 ```bash
-~/projects/hpe-aruba-central-mcp/.venv/bin/python ~/projects/hpe-aruba-central-mcp/approve.py            # list plans waiting
-~/projects/hpe-aruba-central-mcp/.venv/bin/python ~/projects/hpe-aruba-central-mcp/approve.py P-1A2B3C   # review and approve
+~/projects/hpe-networking-mcp/.venv/bin/python ~/projects/hpe-networking-mcp/approve.py            # list plans waiting
+~/projects/hpe-networking-mcp/.venv/bin/python ~/projects/hpe-networking-mcp/approve.py P-1A2B3C   # review and approve
 ```
 
 It prints the plan (steps, diffs, notes) and asks you to type the plan id. It refuses to run without a terminal, so a
@@ -473,6 +488,88 @@ Approving hub fix plans stays in the hub (dashboard or `APPROVE P-xxxx` in chat)
 - **Tests:** `CENTRAL_MOCK=1 python selftest.py` (mock: plan → approval → apply, declined approval, stale plan,
   rollback, write mode off, wrong workspace and approval through `approve.py`, against an in-memory configuration API; PowerShell: `$env:CENTRAL_MOCK="1"; python selftest.py`) or `python selftest.py --live` (needs the `CENTRAL_*` env).
 
+## Apstra (data center fabrics)
+
+`apstra_server.py` works with Apstra's own change model instead of replacing it. Changes are made in the **staged**
+blueprint, Apstra validates them, and only a **deploy** (commit) pushes them to the fabric. Every committed version
+is kept as a Time Voyager **revision** that can be rolled back to.
+
+### Tools
+
+| Tool | Apstra API | What it does |
+|---|---|---|
+| `apstra_whoami` | `/api/version` | Server URL, Apstra version, user, pinned blueprints, write and approval mode |
+| `apstra_list_blueprints` | `/api/blueprints` | Blueprints, and which ones this server may change |
+| `apstra_blueprint_status` | `diff-status`, `deploy`, `errors`, `anomalies` | Staging vs deployed version, deploy state, build errors, anomaly count |
+| `apstra_get_anomalies` | `anomalies` | Active anomalies |
+| `apstra_staged_diff` | `diff` | What is staged but not deployed |
+| `apstra_graph_query` | `POST qe` | Read-only graph query on the staging, deployed or operation graph |
+| `apstra_api_get` | GET (allow-listed prefixes) | Any other read endpoint, e.g. virtual networks, rendered device config, templates, pools |
+| `apstra_list_revisions` | `revisions` | Time Voyager revisions |
+| `apstra_stage_plan` | (plan only) | Plan changes to the staged blueprint (POST/PUT/PATCH/DELETE under the blueprint) |
+| `apstra_deploy_plan` | (plan only) | Plan a deploy of the staged version, with an anomaly baseline |
+| `apstra_revert_plan` | (plan only) | Plan discarding all uncommitted staged changes |
+| `apstra_rollback_plan` | (plan only) | Plan staging an older revision (Time Voyager); deploy it with a second plan |
+| `apstra_apply` | `PUT deploy`, `POST revert`, `POST rollback`, staged edits | **The only tool that writes.** Checks write mode, pin, human approval and versions, then runs the plan |
+| `apstra_apply_status` | (memory) | Progress of a long apply (deploy) |
+| `apstra_plans` / `apstra_audit` | (memory / local log) | Plans waiting for approval; applies, refusals and deploy results |
+
+### The flow
+
+1. **Stage** (`apstra_stage_plan`): the blueprint must have no uncommitted changes (`allow_dirty_staging=True`
+   overrides this). PUT / PATCH / DELETE targets are read first: the plan shows the field diff and keeps a backup.
+   Deploy, revert, rollback and graph-query paths are refused here: they are separate plans.
+2. **Apply** (`apstra_apply`): write mode on, blueprint pinned, a person approves this exact plan outside the chat,
+   and the staging and deployed versions are the ones the plan was built on (otherwise `STALE`, nothing written).
+   If a staged step fails, the staged blueprint is **reverted** to the deployed version.
+3. **Deploy** (`apstra_deploy_plan` → `apstra_apply`): refused when there is nothing to deploy or Apstra reports
+   build errors. After the deploy the server waits for Apstra to finish, waits `APSTRA_POSTCHECK_SECONDS`, and
+   compares the anomalies with the baseline taken when the plan was built: new and cleared anomalies are reported.
+4. **Rollback** (`apstra_rollback_plan` → apply → `apstra_deploy_plan` → apply): when new anomalies appear the
+   result names the previous revision. Rolling back stages that revision; a second approved plan deploys it.
+
+`approve.py` approves Apstra plans too (their ids start with `A-`, Central plans with `P-`).
+
+### Setup
+
+```bash
+bash setup.sh apstra --live      # Windows: .\setup.ps1 apstra -Live
+```
+
+It asks for the Apstra URL, user and password, whether to verify the TLS certificate (answer *no* only for a lab
+with a self-signed certificate), tests the connection, lists the blueprints, and asks whether to allow changes and
+on which blueprint(s). The server is registered as `apstra` in Claude Desktop; if another server already uses that
+name, the script asks whether to replace it or to register this one as `apstra-guarded`.
+
+Environment (`env` of the entry in `claude_desktop_config.json`):
+
+| Variable | Meaning |
+|---|---|
+| `APSTRA_URL`, `APSTRA_USERNAME`, `APSTRA_PASSWORD` | Apstra server and an account (use a least-privilege role) |
+| `APSTRA_VERIFY_SSL` | `1` (default) verifies the certificate; `0` for a lab with a self-signed certificate |
+| `APSTRA_CA_BUNDLE` | PEM file of the CA that signed the Apstra certificate |
+| `APSTRA_WRITE_ENABLED` | `1` allows `apstra_apply` (default: off, read-only) |
+| `APSTRA_ALLOWED_BLUEPRINTS` | Blueprint id(s) this server may change, comma-separated; required to write |
+| `APSTRA_APPROVAL_MODE` | `auto` (default), `elicit`, `file` or `chat` (lab / demo only), as for Central |
+| `APSTRA_STATE_DIR` | Plans, approvals and audit log (default `~/.apstra-mcp`) |
+| `APSTRA_PLAN_TTL_MINUTES`, `APSTRA_DEPLOY_TIMEOUT`, `APSTRA_POSTCHECK_SECONDS` | 60 min, 300 s, 30 s by default |
+| `APSTRA_MOCK` | `1` runs against an in-memory blueprint |
+
+### Known limits
+
+- Endpoint paths follow Juniper's official SDK (`aos-sdk-api` 6.2). The server is tested against an in-memory mock;
+  check it against your Apstra version in a lab first (`apstra_whoami`, `apstra_blueprint_status`, a small stage,
+  deploy and rollback).
+- The blueprint lock of newer Apstra versions is not used. Concurrent changes are caught by the version check at
+  apply time instead (the plan becomes `STALE`).
+- The anomaly comparison is a snapshot after a fixed wait: anomalies that need longer to appear are not caught.
+- Time Voyager cannot roll back in every case (for example after an Apstra upgrade, a NOS version change or
+  accepted manual device configuration); Apstra reports this when the rollback is applied.
+- A stage plan makes raw API calls under the blueprint. Read an existing object first to learn its JSON; there are
+  no dedicated builders for virtual networks or connectivity templates yet.
+- **Tests:** `python selftest_apstra.py` (mock) or `python selftest_apstra.py --live` (read-only, needs the
+  `APSTRA_*` env).
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
@@ -483,3 +580,7 @@ MIT, see [LICENSE](LICENSE).
 - [Making API calls](https://developer.arubanetworks.com/new-central/docs/making-api-calls)
 - [API reference](https://developer.arubanetworks.com/new-central/reference)
 - Endpoint paths follow the official [pycentral](https://github.com/aruba/pycentral) v2 SDK.
+- Apstra endpoint paths follow Juniper's official SDK (`aos-sdk-api`, used by the
+  [juniper.apstra Ansible collection](https://github.com/Juniper/apstra-ansible-collection)).
+- [Apstra Time Voyager](https://www.juniper.net/documentation/us/en/software/apstra6.1/apstra-user-guide/topics/concept/time-voyager.html)
+  and [Commit / Revert changes](https://www.juniper.net/documentation/us/en/software/apstra6.1/apstra-user-guide/topics/task/blueprint-commit-revert.html).

@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
-# Set up the Aruba Central MCP server for Claude Desktop (macOS).
+# HPE Networking MCP: set up the MCP servers of this repository for Claude Desktop (macOS).
 #
-# Usage:
-#   bash setup.sh                    -> install + register with Claude Desktop in MOCK mode (dummy data)
-#   bash setup.sh --live             -> use real Central credentials (asked interactively)
+# Usage (Aruba Central; "central" may be left out, so the older commands keep working):
+#   bash setup.sh [central]          -> install + register with Claude Desktop in MOCK mode (dummy data)
+#   bash setup.sh [central] --live   -> use real Central credentials (asked interactively)
 #   bash setup.sh --stream           -> also run the stream collector in the background (simulator)
 #   bash setup.sh --live --stream    -> stream collector against the real Central (needs Advanced licenses)
 #   bash setup.sh --stop-stream      -> stop and remove the stream collector
 #   bash setup.sh --stream-status    -> collector status + log tail
+#
+# Usage (Apstra):
+#   bash setup.sh apstra             -> register the Apstra server in MOCK mode (in-memory blueprint)
+#   bash setup.sh apstra --live      -> real Apstra: URL, user, password, TLS check, and the blueprint(s) it may change
+#
+#   bash setup.sh all [--live]       -> both, one after the other
 #
 # Optional: CENTRAL_CA_BUNDLE=/path/root-ca.pem bash setup.sh --live
 #           (when SSL inspection is used and its root CA is not in the Keychain)
@@ -26,6 +32,21 @@ PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 LOG="$HOME/Library/Logs/aruba-central-mcp-collector.log"
 MODE="mock"
 STREAM=0
+SERVER="central"
+case "${1:-}" in
+  central|apstra|all) SERVER="$1"; shift ;;
+esac
+if [[ "$SERVER" == "all" ]]; then
+  bash "$0" central "$@"
+  echo
+  bash "$0" apstra "$@"
+  exit 0
+fi
+if [[ "$SERVER" == "apstra" ]]; then
+  for arg in "$@"; do
+    [[ "$arg" == "--live" ]] || { echo "Only --live is supported for apstra (got: $arg)" >&2; exit 1; }
+  done
+fi
 
 stop_stream() {
   launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
@@ -74,6 +95,104 @@ fi
 [[ -x "$DIR/.venv/bin/python" ]] || "$PY" -m venv "$DIR/.venv"
 "$DIR/.venv/bin/python" -m pip install -q --upgrade pip
 "$DIR/.venv/bin/python" -m pip install -q -r "$DIR/requirements.txt"
+
+# Apstra: self-test, credentials, blueprint pinning and registration, then stop.
+if [[ "$SERVER" == "apstra" ]]; then
+  echo "==> Self-test (Apstra, mock)"
+  "$DIR/.venv/bin/python" "$DIR/selftest_apstra.py"
+  A_URL="" ; A_USER="" ; A_PASS="" ; A_VERIFY="1" ; A_WRITE=0 ; A_PINS=""
+  if [[ "$MODE" == "live" ]]; then
+    read -r -p "APSTRA_URL (e.g. https://apstra.example.local): " A_URL
+    A_URL="${A_URL%/}"
+    if [[ ! "$A_URL" =~ ^https?://[^/[:space:]]+$ ]]; then
+      echo "APSTRA_URL must look like https://host or https://host:port" >&2
+      exit 1
+    fi
+    read -r -p "APSTRA_USERNAME: " A_USER
+    read -r -s -p "APSTRA_PASSWORD (hidden): " A_PASS; echo
+    read -r -p "Verify the Apstra TLS certificate? Answer n only for a lab with a self-signed certificate [Y/n]: " ANS
+    [[ "$ANS" =~ ^[Nn] ]] && A_VERIFY="0"
+    echo "==> Testing the connection to Apstra"
+    if ! CHECK="$(APSTRA_URL="$A_URL" APSTRA_USERNAME="$A_USER" APSTRA_PASSWORD="$A_PASS" APSTRA_VERIFY_SSL="$A_VERIFY" \
+        APSTRA_CA_BUNDLE="${APSTRA_CA_BUNDLE:-}" "$DIR/.venv/bin/python" "$DIR/apstra_server.py" --check 2>/dev/null)"; then
+      echo "Connection to Apstra failed: $CHECK" >&2
+      exit 1
+    fi
+    "$DIR/.venv/bin/python" -c 'import json, sys
+d = json.loads(sys.argv[1])
+print("    Apstra version:", (d.get("version") or {}).get("version"))
+for i, b in enumerate(d["blueprints"], 1):
+    print("    [%d] %s  (%s)" % (i, b["label"], b["id"]))' "$CHECK"
+    echo "    Write mode lets Claude stage, deploy, revert and roll back, after you approve each plan."
+    read -r -p "Allow changes in Apstra? [y/N]: " ANS
+    if [[ "$ANS" =~ ^[Yy] ]]; then
+      read -r -p "Blueprint number(s) this server may change, comma-separated (e.g. 1 or 1,3): " PICKS
+      A_PINS="$("$DIR/.venv/bin/python" -c 'import json, sys
+d = json.loads(sys.argv[1])["blueprints"]
+ids = []
+for p in sys.argv[2].replace(" ", "").split(","):
+    if p.isdigit() and 1 <= int(p) <= len(d):
+        ids.append(d[int(p) - 1]["id"])
+print(",".join(dict.fromkeys(ids)))' "$CHECK" "$PICKS")"
+      if [[ -n "$A_PINS" ]]; then A_WRITE=1; echo "    Write mode: ON, pinned to $A_PINS"
+      else echo "    No valid blueprint selected: write mode stays OFF"; fi
+    else
+      echo "    Write mode: OFF (read-only)"
+    fi
+  fi
+
+  mkdir -p "$(dirname "$CONFIG")"
+  [[ -f "$CONFIG" ]] || echo '{}' > "$CONFIG"
+  KEY="apstra"
+  EXISTING="$(CONFIG="$CONFIG" "$DIR/.venv/bin/python" -c 'import json, os
+raw = open(os.environ["CONFIG"]).read().strip()
+e = (json.loads(raw) if raw else {}).get("mcpServers", {}).get("apstra") or {}
+print(" ".join([e.get("command", "")] + list(e.get("args", []))).strip())')"
+  if [[ -n "$EXISTING" && "$EXISTING" != *"$DIR/apstra_server.py"* ]]; then
+    echo "Claude Desktop already has another MCP server called 'apstra': $EXISTING"
+    read -r -p "Replace it with this one? (n = register this one as 'apstra-guarded') [y/N]: " ANS
+    [[ "$ANS" =~ ^[Yy] ]] || KEY="apstra-guarded"
+  fi
+  cp "$CONFIG" "$CONFIG.bak.$(date +%Y%m%d-%H%M%S)"
+  MODE="$MODE" DIR="$DIR" CONFIG="$CONFIG" KEY="$KEY" A_URL="$A_URL" A_USER="$A_USER" A_PASS="$A_PASS" \
+  A_VERIFY="$A_VERIFY" A_WRITE="$A_WRITE" A_PINS="$A_PINS" A_CA="${APSTRA_CA_BUNDLE:-}" \
+  "$DIR/.venv/bin/python" - <<'APSTRAEOF'
+import json, os
+cfg_path = os.environ["CONFIG"]
+with open(cfg_path) as f:
+    raw = f.read().strip()
+cfg = json.loads(raw) if raw else {}
+d, key = os.environ["DIR"], os.environ["KEY"]
+old_env = (cfg.get("mcpServers", {}).get(key) or {}).get("env") or {}
+# keep settings this script does not manage
+env = {k: v for k, v in old_env.items() if k in ("APSTRA_APPROVAL_MODE", "APSTRA_CA_BUNDLE", "APSTRA_STATE_DIR",
+                                                 "APSTRA_DEPLOY_TIMEOUT", "APSTRA_POSTCHECK_SECONDS")}
+if os.environ["MODE"] == "live":
+    env.update({"APSTRA_URL": os.environ["A_URL"], "APSTRA_USERNAME": os.environ["A_USER"],
+                "APSTRA_PASSWORD": os.environ["A_PASS"], "APSTRA_VERIFY_SSL": os.environ["A_VERIFY"]})
+    if os.environ.get("A_CA"):
+        env["APSTRA_CA_BUNDLE"] = os.environ["A_CA"]
+    if os.environ["A_WRITE"] == "1" and os.environ.get("A_PINS"):
+        env["APSTRA_WRITE_ENABLED"] = "1"
+        env["APSTRA_ALLOWED_BLUEPRINTS"] = os.environ["A_PINS"]
+else:
+    env["APSTRA_MOCK"] = "1"
+cfg.setdefault("mcpServers", {})[key] = {
+    "command": f"{d}/.venv/bin/python",
+    "args": [f"{d}/apstra_server.py"],
+    "env": env,
+}
+with open(cfg_path, "w") as f:
+    json.dump(cfg, f, indent=2)
+print("Other registered MCP servers were kept:", ", ".join(k for k in cfg["mcpServers"] if k != key) or "-")
+APSTRAEOF
+  chmod 600 "$CONFIG"
+  echo
+  echo "Done. '$KEY' is registered in Claude Desktop ($MODE mode)."
+  echo "Quit Claude Desktop completely (Cmd+Q) and open it again to load the server."
+  [[ "$MODE" == "mock" ]] && echo "Once you have Apstra credentials, run: bash setup.sh apstra --live"
+  exit 0
+fi
 
 # 3. Self-test (mock mode)
 echo "==> Self-test"

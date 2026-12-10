@@ -1,16 +1,23 @@
 <#
 .SYNOPSIS
-  Set up the Aruba Central MCP server for Claude Desktop (Windows).
+  HPE Networking MCP: set up the MCP servers of this repository for Claude Desktop (Windows).
 
 .DESCRIPTION
-  Windows counterpart of setup.sh.
+  Windows counterpart of setup.sh. The first argument picks the server: central (default), apstra or all.
 
+  Aruba Central ("central" may be left out, so the older commands keep working):
     .\setup.ps1                   install + register with Claude Desktop in MOCK mode (dummy data)
     .\setup.ps1 -Live             use real Central credentials (asked interactively)
     .\setup.ps1 -Stream           also run the stream collector in the background (simulator)
     .\setup.ps1 -Live -Stream     stream collector against the real Central (needs Advanced licenses)
     .\setup.ps1 -StopStream       stop and remove the stream collector
     .\setup.ps1 -StreamStatus     collector status + log tail
+
+  Apstra:
+    .\setup.ps1 apstra            register the Apstra server in MOCK mode (in-memory blueprint)
+    .\setup.ps1 apstra -Live      real Apstra: URL, user, password, TLS check, and the blueprint(s) it may change
+
+    .\setup.ps1 all [-Live]       both, one after the other
 
   If script execution is blocked by the execution policy, run it as:
     powershell -ExecutionPolicy Bypass -File .\setup.ps1 [-Live] [-Stream]
@@ -29,6 +36,9 @@
 #>
 [CmdletBinding()]
 param(
+    [Parameter(Position = 0)]
+    [ValidateSet("central", "apstra", "all")]
+    [string]$Server = "central",
     [switch]$Live,
     [switch]$Stream,
     [switch]$StopStream,
@@ -51,6 +61,30 @@ $UserId    = "$env:USERDOMAIN\$env:USERNAME"
 $Mode      = if ($Live) { "live" } else { "mock" }
 
 function Write-Step([string]$msg) { Write-Host "==> $msg" }
+
+# Config locations: the MSIX install reads a virtualized copy, the standard installer reads %APPDATA%.
+function Get-ClaudeConfigs {
+    $found = @()
+    $msixPkg = Get-ChildItem (Join-Path $env:LOCALAPPDATA "Packages") -Directory -Filter "Claude_*" -ErrorAction SilentlyContinue |
+               Select-Object -First 1
+    $std = Join-Path $env:APPDATA "Claude\claude_desktop_config.json"
+    if ($msixPkg) {
+        $found += Join-Path $msixPkg.FullName "LocalCache\Roaming\Claude\claude_desktop_config.json"
+    }
+    if (-not $msixPkg -or (Test-Path $std)) { $found += $std }
+    return ,$found
+}
+
+if ($Server -eq "all") {
+    & $PSCommandPath central -Live:$Live -Stream:$Stream
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Write-Host ""
+    & $PSCommandPath apstra -Live:$Live
+    exit $LASTEXITCODE
+}
+if ($Server -eq "apstra" -and ($Stream -or $StopStream -or $StreamStatus)) {
+    throw "The stream options are for Aruba Central only."
+}
 
 function Invoke-Checked([string]$exe, [string[]]$arguments, [string]$what) {
     & $exe @arguments
@@ -131,6 +165,142 @@ Invoke-Checked $VenvPy @("-m", "pip", "install", "-q", "--upgrade", "pip") "Upgr
 Invoke-Checked $VenvPy @("-m", "pip", "install", "-q", "-r", (Join-Path $Dir "requirements.txt")) "Installing dependencies"
 
 # ---------------------------------------------------------------------------
+# Apstra: self-test, credentials, blueprint pinning and registration, then stop
+# ---------------------------------------------------------------------------
+
+if ($Server -eq "apstra") {
+    Write-Step "Self-test (Apstra, mock)"
+    Invoke-Checked $VenvPy @((Join-Path $Dir "selftest_apstra.py")) "Self-test"
+
+    $AUrl = ""; $AUser = ""; $APass = ""; $AVerify = "1"; $AWrite = "0"; $APins = ""
+    if ($Live) {
+        $AUrl = (Read-Host "APSTRA_URL (e.g. https://apstra.example.local)").Trim().TrimEnd("/")
+        if ($AUrl -notmatch '^https?://[^/\s]+$') { throw "APSTRA_URL must look like https://host or https://host:port" }
+        $AUser = (Read-Host "APSTRA_USERNAME").Trim()
+        $secure = Read-Host "APSTRA_PASSWORD (hidden)" -AsSecureString
+        $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+        try { $APass = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
+        finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+        $ans = Read-Host "Verify the Apstra TLS certificate? Answer n only for a lab with a self-signed certificate [Y/n]"
+        if ($ans -match '^[Nn]') { $AVerify = "0" }
+
+        Write-Step "Testing the connection to Apstra"
+        $env:APSTRA_URL = $AUrl; $env:APSTRA_USERNAME = $AUser; $env:APSTRA_PASSWORD = $APass
+        $env:APSTRA_VERIFY_SSL = $AVerify
+        try {
+            $check = (& $VenvPy (Join-Path $Dir "apstra_server.py") --check 2>$null | Select-Object -Last 1)
+            $checkExit = $LASTEXITCODE
+        } finally {
+            Remove-Item Env:APSTRA_URL, Env:APSTRA_USERNAME, Env:APSTRA_PASSWORD, Env:APSTRA_VERIFY_SSL -ErrorAction SilentlyContinue
+        }
+        if ($checkExit -ne 0 -or -not $check) { throw "Connection to Apstra failed: $check" }
+        $info = $check | ConvertFrom-Json
+        $verProp = $info.PSObject.Properties['version']
+        $verText = if ($verProp -and $verProp.Value.PSObject.Properties['version']) { $verProp.Value.version } else { "unknown" }
+        Write-Host "    Apstra version: $verText"
+        $bps = @($info.blueprints)
+        for ($i = 0; $i -lt $bps.Count; $i++) { Write-Host ("    [{0}] {1}  ({2})" -f ($i + 1), $bps[$i].label, $bps[$i].id) }
+        Write-Host "    Write mode lets Claude stage, deploy, revert and roll back, after you approve each plan."
+        $ans = Read-Host "Allow changes in Apstra? [y/N]"
+        if ($ans -match '^[Yy]') {
+            $picks = Read-Host "Blueprint number(s) this server may change, comma-separated (e.g. 1 or 1,3)"
+            $ids = @()
+            foreach ($p in ($picks -replace '\s', '').Split(',')) {
+                $n = 0
+                if ([int]::TryParse($p, [ref]$n) -and $n -ge 1 -and $n -le $bps.Count) {
+                    $id = $bps[$n - 1].id
+                    if ($ids -notcontains $id) { $ids += $id }
+                }
+            }
+            $APins = $ids -join ","
+            if ($APins) { $AWrite = "1"; Write-Host "    Write mode: ON, pinned to $APins" }
+            else { Write-Host "    No valid blueprint selected: write mode stays OFF" }
+        } else {
+            Write-Host "    Write mode: OFF (read-only)"
+        }
+    }
+
+    $configs = Get-ClaudeConfigs
+    $key = "apstra"
+    foreach ($c in $configs) {
+        if (-not (Test-Path $c)) { continue }
+        $raw = (Get-Content $c -Raw -Encoding UTF8)
+        if (-not $raw -or -not $raw.Trim()) { continue }
+        $cfgObj = $raw.TrimStart([char]0xFEFF) | ConvertFrom-Json
+        $servers = $cfgObj.PSObject.Properties['mcpServers']
+        if (-not $servers) { continue }
+        $existing = $servers.Value.PSObject.Properties['apstra']
+        if ($existing) {
+            $argsProp = $existing.Value.PSObject.Properties['args']
+            $argText = if ($argsProp) { ($argsProp.Value -join " ") } else { "" }
+            $cmdProp = $existing.Value.PSObject.Properties['command']
+            $cmdText = if ($cmdProp) { $cmdProp.Value } else { "" }
+            if ($argText -notlike "*apstra_server.py*") {
+                Write-Host "Claude Desktop already has another MCP server called 'apstra': $cmdText $argText"
+                $ans = Read-Host "Replace it with this one? (n = register this one as 'apstra-guarded') [y/N]"
+                if ($ans -notmatch '^[Yy]') { $key = "apstra-guarded" }
+            }
+        }
+        break
+    }
+
+    $apstraScript = @'
+import json, os, shutil, time
+
+d, key = os.environ["DIR"], os.environ["KEY"]
+stamp = time.strftime("%Y%m%d-%H%M%S")
+for cfg_path in [p for p in os.environ["CONFIGS"].split("|") if p]:
+    os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
+    cfg = {}
+    if os.path.exists(cfg_path):
+        shutil.copy2(cfg_path, f"{cfg_path}.bak.{stamp}")
+        with open(cfg_path, encoding="utf-8-sig") as f:
+            raw = f.read().strip()
+        cfg = json.loads(raw) if raw else {}
+    old_env = ((cfg.get("mcpServers") or {}).get(key) or {}).get("env") or {}
+    # keep settings this script does not manage
+    env = {k: v for k, v in old_env.items() if k in ("APSTRA_APPROVAL_MODE", "APSTRA_CA_BUNDLE", "APSTRA_STATE_DIR",
+                                                     "APSTRA_DEPLOY_TIMEOUT", "APSTRA_POSTCHECK_SECONDS")}
+    if os.environ["MODE"] == "live":
+        env.update({"APSTRA_URL": os.environ["A_URL"], "APSTRA_USERNAME": os.environ["A_USER"],
+                    "APSTRA_PASSWORD": os.environ["A_PASS"], "APSTRA_VERIFY_SSL": os.environ["A_VERIFY"]})
+        if os.environ.get("A_CA"):
+            env["APSTRA_CA_BUNDLE"] = os.environ["A_CA"]
+        if os.environ.get("A_WRITE") == "1" and os.environ.get("A_PINS"):
+            env["APSTRA_WRITE_ENABLED"] = "1"
+            env["APSTRA_ALLOWED_BLUEPRINTS"] = os.environ["A_PINS"]
+    else:
+        env["APSTRA_MOCK"] = "1"
+    cfg.setdefault("mcpServers", {})[key] = {
+        "command": os.path.join(d, ".venv", "Scripts", "python.exe"),
+        "args": [os.path.join(d, "apstra_server.py")],
+        "env": env,
+    }
+    with open(cfg_path, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+    print("Updated", cfg_path)
+'@
+    $tmpA = Join-Path $env:TEMP ("apstra-mcp-setup-" + [guid]::NewGuid().ToString("N") + ".py")
+    Set-Content -Path $tmpA -Value $apstraScript -Encoding UTF8
+    $names = @("DIR", "KEY", "MODE", "CONFIGS", "A_URL", "A_USER", "A_PASS", "A_VERIFY", "A_WRITE", "A_PINS", "A_CA")
+    $env:DIR = $Dir; $env:KEY = $key; $env:MODE = $Mode; $env:CONFIGS = ($configs -join "|")
+    $env:A_URL = $AUrl; $env:A_USER = $AUser; $env:A_PASS = $APass; $env:A_VERIFY = $AVerify
+    $env:A_WRITE = $AWrite; $env:A_PINS = $APins
+    $env:A_CA = if ($env:APSTRA_CA_BUNDLE) { $env:APSTRA_CA_BUNDLE } else { "" }
+    try {
+        Invoke-Checked $VenvPy @($tmpA) "Updating the Claude Desktop config"
+    } finally {
+        foreach ($n in $names) { Remove-Item "Env:$n" -ErrorAction SilentlyContinue }
+        Remove-Item $tmpA -Force -ErrorAction SilentlyContinue
+    }
+    Write-Host ""
+    Write-Host "Done. '$key' is registered in Claude Desktop ($Mode mode)."
+    Write-Host "Quit Claude Desktop completely (tray icon > Quit) and open it again to load the server."
+    if (-not $Live) { Write-Host "Once you have Apstra credentials, run: .\setup.ps1 apstra -Live" }
+    exit 0
+}
+
+# ---------------------------------------------------------------------------
 # 3. Self-test (mock mode)
 # ---------------------------------------------------------------------------
 
@@ -193,15 +363,7 @@ if ($Live) {
 # 5. Register with Claude Desktop (+ collector settings)
 # ---------------------------------------------------------------------------
 
-# Config locations: the MSIX install reads a virtualized copy, the standard installer reads %APPDATA%.
-$configs = @()
-$msix = Get-ChildItem (Join-Path $env:LOCALAPPDATA "Packages") -Directory -Filter "Claude_*" -ErrorAction SilentlyContinue |
-        Select-Object -First 1
-$stdConfig = Join-Path $env:APPDATA "Claude\claude_desktop_config.json"
-if ($msix) {
-    $configs += Join-Path $msix.FullName "LocalCache\Roaming\Claude\claude_desktop_config.json"
-}
-if (-not $msix -or (Test-Path $stdConfig)) { $configs += $stdConfig }
+$configs = Get-ClaudeConfigs
 
 if ($Stream) { Stop-Collector }
 

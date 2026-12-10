@@ -8,8 +8,9 @@ MCP server for HPE Aruba Networking Central (New Central / GreenLake), built on 
 - Auth  : OAuth2 client_credentials against HPE GreenLake SSO
           (tokens last 2 hours; cached and refreshed automatically)
 - Scope : read-only monitoring (GET). Configuration changes (profile CRUD + assignments) only go through
-          plan -> explicit user approval -> central_config_apply. Write mode is on by default; set
-          CENTRAL_WRITE_ENABLED=0 to turn it off.
+          plan -> human approval outside the chat -> central_config_apply. Write mode is OFF by default.
+- Guard : writes need CENTRAL_WRITE_ENABLED=1, a pinned workspace (CENTRAL_EXPECTED_WORKSPACE), an approval
+          the model cannot give itself (MCP elicitation prompt or approve.py), and a state check at apply time.
 - Mode  : CENTRAL_MOCK=1 for testing without access to Central (dummy data).
 
 Environment variables:
@@ -18,12 +19,17 @@ Environment variables:
   CENTRAL_CLIENT_SECRET
   CENTRAL_TOKEN_URL      optional, default https://sso.common.cloud.hpe.com/as/token.oauth2
   CENTRAL_MOCK           optional, "1" for mock mode
-  CENTRAL_WRITE_ENABLED  optional, "0" disables central_config_apply
+  CENTRAL_WRITE_ENABLED  optional, "1" enables central_config_apply (default: off, read-only)
+  CENTRAL_EXPECTED_WORKSPACE  GreenLake workspace id(s) this server may write to (comma-separated); required to write
+  CENTRAL_APPROVAL_MODE  auto (default) | elicit | file | chat  (chat = lab/demo only, see README)
+  CENTRAL_WORKSPACE_CLAIM  optional, token claim that holds the workspace id (default: autodetect)
   CENTRAL_HUB_URL / CENTRAL_HUB_TOKEN / CENTRAL_HUB_CA_BUNDLE  optional, for the central_hub_* tools
 """
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import sys
@@ -38,6 +44,13 @@ try:  # MCP Python SDK 2.x
 except ImportError:  # MCP Python SDK 1.x
     from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
+
+try:  # MCP Python SDK 2.x
+    from mcp.server.mcpserver import Context
+except ImportError:  # MCP Python SDK 1.x
+    from mcp.server.fastmcp import Context
+import anyio
+from pydantic import BaseModel, Field
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=True)
 
@@ -80,7 +93,10 @@ mcp = FastMCP(
         "central_config_get / central_config_assignments. To change something, build a plan with "
         "central_wlan_plan_create, central_mpsk_plan_create or central_config_plan (nothing is written yet), "
         "show the steps and diff to the user clearly, and call central_config_apply ONLY after the user "
-        "explicitly approved that plan_id. Never show passphrases or secrets unless the user asks for them. "
+        "explicitly approved that plan_id. Start any configuration work with central_whoami to confirm the "
+        "workspace. central_config_apply then asks the user to approve the plan OUTSIDE the chat (an approval "
+        "prompt, or approve.py in a terminal) and re-checks Central; a NOT_APPROVED, STALE or refused result is "
+        "final for that call: report it to the user and never try to work around it. Never show passphrases or secrets unless the user asks for them. "
         "Every switch (access/aggregation/core), AP and gateway profile is reachable: central_config_catalog maps "
         "a feature (VLAN, STP, LAG, OSPF, BGP, VSX, VSF, DHCP, AAA, UBT, ...) to its profile type; learn the JSON "
         "from an existing profile with central_config_list/get; use 'device:<serial>' scopes for per-device values. "
@@ -183,6 +199,17 @@ class CentralClient:
         self._token_exp = time.time() + int(body.get("expires_in", 7199))
         log("New access token obtained")
         return self._token
+
+    def token_claims(self) -> dict:
+        """Claims of the access token, decoded but not verified: only used to tell which workspace this is."""
+        token = self._get_token()
+        try:
+            part = token.split(".")[1]
+            part += "=" * (-len(part) % 4)
+            claims = json.loads(base64.urlsafe_b64decode(part))
+            return claims if isinstance(claims, dict) else {}
+        except (IndexError, ValueError):
+            return {}
 
     def get(self, path: str, params: dict[str, Any] | None = None) -> Any:
         return self.request("GET", path, params)
@@ -930,9 +957,25 @@ import config_catalog
 import threading
 from pathlib import Path
 
-WRITE_ENABLED = os.environ.get("CENTRAL_WRITE_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
+# Write mode is OFF unless CENTRAL_WRITE_ENABLED=1 (production default: read-only).
+WRITE_ENABLED = os.environ.get("CENTRAL_WRITE_ENABLED", "0").strip().lower() in ("1", "true", "yes", "on")
 STATE_DIR = Path(os.environ.get("CENTRAL_STATE_DIR", Path.home() / ".aruba-central-mcp"))
 AUDIT_LOG = Path(os.environ.get("CENTRAL_WRITE_AUDIT", STATE_DIR / "write-audit.jsonl"))
+PLAN_DIR = STATE_DIR / "plans"          # plan summaries for approve.py (no secrets)
+APPROVAL_DIR = STATE_DIR / "approvals"  # approvals written by approve.py
+# Who approves a plan before central_config_apply writes it:
+#   auto   (default) an MCP elicitation prompt when the client supports it, otherwise an approval file
+#   elicit only the elicitation prompt
+#   file   only an approval file written by approve.py in a terminal
+#   chat   trust the approval given in the chat (lab/demo only: nothing stops the model approving itself)
+APPROVAL_MODE = os.environ.get("CENTRAL_APPROVAL_MODE", "auto").strip().lower()
+if APPROVAL_MODE not in ("auto", "elicit", "file", "chat"):
+    print(f"[aruba-central-mcp] unknown CENTRAL_APPROVAL_MODE {APPROVAL_MODE!r}, using 'file'", file=sys.stderr)
+    APPROVAL_MODE = "file"
+EXPECTED_WORKSPACES = {w.strip() for w in os.environ.get("CENTRAL_EXPECTED_WORKSPACE", "").split(",") if w.strip()}
+WORKSPACE_CLAIMS = tuple(c for c in (os.environ.get("CENTRAL_WORKSPACE_CLAIM", "").strip(),
+                                     "platform_customer_id", "hpe_workspace_id", "workspace_id", "hpe_tenant_id",
+                                     "tenant_id") if c)
 CONFIG_PREFIX = "network-config/v1alpha1"
 PLAN_TTL = int(os.environ.get("CENTRAL_PLAN_TTL_MINUTES", "60")) * 60
 # Plans with more steps than this run in the background; poll central_config_apply_status.
@@ -998,6 +1041,40 @@ def redact(obj: Any, key: str = "") -> Any:
     return obj
 
 
+def _state_hash(obj: Any) -> str:
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _workspace() -> dict:
+    """The GreenLake workspace the credentials belong to, read from the access token."""
+    if MOCK:
+        return {"workspace_id": "mock-workspace", "claim": "mock", "claim_keys": []}
+    claims = _client_or_raise().token_claims()
+    for k in WORKSPACE_CLAIMS:
+        if claims.get(k):
+            return {"workspace_id": str(claims[k]), "claim": k, "claim_keys": sorted(claims)}
+    return {"workspace_id": None, "claim": None, "claim_keys": sorted(claims)}
+
+
+def _check_workspace() -> str:
+    """Refuse to write unless the connected workspace is a pinned one. Returns the workspace id."""
+    ws = _workspace()
+    if MOCK and not EXPECTED_WORKSPACES:
+        return ws["workspace_id"]
+    if not EXPECTED_WORKSPACES:
+        raise CentralError(
+            "No workspace is pinned, so writing is refused. Set CENTRAL_EXPECTED_WORKSPACE to the workspace id "
+            f"this server may change (connected now: {ws['workspace_id'] or 'unknown'}; see central_whoami), "
+            "or run setup.sh --live again, then restart Claude.")
+    if not ws["workspace_id"]:
+        raise CentralError("Could not read the workspace id from the access token (claims: "
+                           + ", ".join(ws["claim_keys"]) + "). Set CENTRAL_WORKSPACE_CLAIM. Writing is refused.")
+    if ws["workspace_id"] not in EXPECTED_WORKSPACES:
+        raise CentralError(f"Connected to workspace {ws['workspace_id']}, but this server is pinned to "
+                           f"{', '.join(sorted(EXPECTED_WORKSPACES))}. Writing is refused.")
+    return ws["workspace_id"]
+
+
 def _profile_path(profile_type: str, name: str | None = None) -> str:
     if not PROFILE_TYPE_RE.match(profile_type or ""):
         raise CentralError(f"invalid profile_type: {profile_type!r}")
@@ -1025,8 +1102,12 @@ def _local_params(scope_id: str | None, device_function: str | None) -> dict[str
 
 
 def _get_profile(profile_type: str, name: str, params: dict | None = None) -> dict | None:
+    return _get_path(_profile_path(profile_type, name), params)
+
+
+def _get_path(path: str, params: dict | None = None) -> dict | None:
     try:
-        data = _client_or_raise().get(_profile_path(profile_type, name), params or {})
+        data = _client_or_raise().get(path, params or {})
         # Central answers 200 with an empty body {} for a profile that does not exist.
         return data if data else None
     except CentralError as e:
@@ -1152,6 +1233,12 @@ def _step(action: str, desc: str, method: str, path: str, *, body: Any = None, p
             "body": body, "params": params or {}, "rollback": rollback}
 
 
+def _pre(kind: str, path: str, params: dict | None = None, **extra: Any) -> dict:
+    """What Central looked like when the plan was built; checked again just before apply."""
+    return {"kind": kind, "path": path, "params": params or {},
+            "key": path + "?" + json.dumps(params or {}, sort_keys=True), **extra}
+
+
 def _assignment_step(op: str, scope: dict, device_function: str, profile_type: str, name: str) -> dict:
     body = {"config-assignment": [{"scope-id": str(scope["id"]), "device-function": device_function,
                                    "profile-type": profile_type, "profile-instance": str(name)}]}
@@ -1161,22 +1248,72 @@ def _assignment_step(op: str, scope: dict, device_function: str, profile_type: s
     # (same as pycentral delete_config_assignment; Central drops a DELETE that carries a body).
     unassign_path = f"{CONFIG_PREFIX}/config-assignments/" + "/".join(
         _quote(s) for s in (scope["id"], device_function, profile_type, name) if str(s) != "")
+    pre = {"kind": "assignment", "key": "assignment:" + unassign_path, "scope_id": str(scope["id"]),
+           "device_function": device_function, "profile_type": profile_type, "name": str(name),
+           "expect": op != "assign"}
     if op == "assign":
         rb = {"method": "DELETE", "path": unassign_path, "body": None, "params": {}}
-        return _step(op, desc, "POST", f"{CONFIG_PREFIX}/config-assignments", body=body, rollback=rb)
-    rb = {"method": "POST", "path": f"{CONFIG_PREFIX}/config-assignments", "body": body, "params": {}}
-    return _step(op, desc, "DELETE", unassign_path, rollback=rb)
+        s = _step(op, desc, "POST", f"{CONFIG_PREFIX}/config-assignments", body=body, rollback=rb)
+    else:
+        rb = {"method": "POST", "path": f"{CONFIG_PREFIX}/config-assignments", "body": body, "params": {}}
+        s = _step(op, desc, "DELETE", unassign_path, rollback=rb)
+    s["pre"] = pre
+    return s
 
 
 def _save_plan(title: str, steps: list[dict], notes: list[str]) -> str:
     plan_id = "P-" + _secrets.token_hex(3).upper()
+    try:
+        ws = _workspace()["workspace_id"]
+    except (CentralError, httpx.HTTPError):
+        ws = None
+    if not (MOCK and not EXPECTED_WORKSPACES) and (not ws or ws not in EXPECTED_WORKSPACES):
+        notes = notes + [f"Workspace {ws or 'unknown'} is not a pinned workspace "
+                         f"({', '.join(sorted(EXPECTED_WORKSPACES)) or 'none pinned'}): apply will be refused."]
     with _plans_lock:
         now = time.time()
         for k in [k for k, v in _plans.items() if v["expires"] < now]:
             _plans.pop(k, None)
         _plans[plan_id] = {"id": plan_id, "title": title, "steps": steps, "notes": notes,
-                           "created": now, "expires": now + PLAN_TTL, "applied": False}
+                           "created": now, "expires": now + PLAN_TTL, "applied": False,
+                           "hash": _state_hash(steps), "workspace": ws}
+    _write_plan_file(plan_id)
     return plan_id
+
+
+def _plan_steps_view(p: dict) -> list[dict]:
+    return [{"no": i + 1, "action": s["action"], "description": s["description"],
+             "request": f"{s['method']} /{s['path']}",
+             **({"diff": s["diff"]} if s.get("diff") else {}),
+             **({"body": redact(s["body"])} if s.get("body") is not None and not s.get("diff") else {})}
+            for i, s in enumerate(p["steps"])]
+
+
+def _write_plan_file(plan_id: str) -> None:
+    """Plan summary (secrets redacted) for approve.py; expired summaries and approvals are removed."""
+    p = _plans[plan_id]
+    try:
+        PLAN_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        now = time.time()
+        for d in (PLAN_DIR, APPROVAL_DIR):
+            for f in (d.glob("P-*.json") if d.exists() else []):
+                try:
+                    if json.loads(f.read_text()).get("expires", 0) < now:
+                        f.unlink()
+                except (OSError, ValueError):
+                    pass
+        f = PLAN_DIR / f"{plan_id}.json"
+        fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            json.dump({"plan_id": plan_id, "title": p["title"], "workspace": p["workspace"], "hash": p["hash"],
+                       "created": p["created"], "expires": p["expires"], "steps": _plan_steps_view(p),
+                       "notes": p["notes"]}, fh, ensure_ascii=False, indent=1, default=str)
+    except OSError as e:
+        log(f"Could not write the plan summary for approve.py: {e}")
+
+
+def _approve_cmd(plan_id: str) -> str:
+    return f"{sys.executable} {Path(__file__).with_name('approve.py')} {plan_id}"
 
 
 def _plan_view(plan_id: str) -> dict:
@@ -1184,16 +1321,19 @@ def _plan_view(plan_id: str) -> dict:
     return {
         "plan_id": plan_id,
         "title": p["title"],
-        "write_mode": "ENABLED" if WRITE_ENABLED else "DISABLED (CENTRAL_WRITE_ENABLED=0 in env)",
+        "write_mode": "ENABLED" if WRITE_ENABLED else "DISABLED (default; set CENTRAL_WRITE_ENABLED=1 to allow writes)",
+        "workspace": p.get("workspace"),
+        "approval": APPROVAL_MODE,
         "expires_in_minutes": int((p["expires"] - time.time()) / 60),
-        "steps": [{"no": i + 1, "action": s["action"], "description": s["description"],
-                   "request": f"{s['method']} /{s['path']}",
-                   **({"diff": s["diff"]} if s.get("diff") else {}),
-                   **({"body": redact(s["body"])} if s.get("body") is not None and not s.get("diff") else {})}
-                  for i, s in enumerate(p["steps"])],
+        "steps": _plan_steps_view(p),
         "notes": p["notes"],
-        "next": ("Show this plan to the user and ask for explicit approval. Once the user approves, "
-                 f"call central_config_apply(plan_id='{plan_id}'). Never apply without the user's approval."),
+        "next": (("Show this plan to the user and ask for explicit approval. Once the user approves, "
+                  f"call central_config_apply(plan_id='{plan_id}'). Never apply without the user's approval. "
+                  "(CENTRAL_APPROVAL_MODE=chat: lab/demo only.)") if APPROVAL_MODE == "chat" else
+                 ("Show this plan to the user. If they want to go ahead, call "
+                  f"central_config_apply(plan_id='{plan_id}'): the server then asks the user to approve it outside "
+                  "the chat (an approval prompt in the app, or this command in a terminal: "
+                  f"{_approve_cmd(plan_id)}). Your own confirmation does not count as approval.")),
     }
 
 
@@ -1524,9 +1664,11 @@ def _build_op(op: dict, ctx: dict) -> tuple[list[dict], list[str], str]:
             if not isinstance(entry["position"], int) or not 1 <= entry["position"] <= 2000:
                 raise CentralError("body.position is required (1-2000; lower is evaluated first, "
                                    "sys_allow_all is at 1999)")
-            steps.append(_step("create", f"Add '{name}' to the policy group at position {entry['position']}",
-                               "PATCH", group_path, body={"policy-group": {"policy-group-list": [entry]}},
-                               rollback={"method": "DELETE", "path": path, "params": {}, "body": None}))
+            s = _step("create", f"Add '{name}' to the policy group at position {entry['position']}",
+                      "PATCH", group_path, body={"policy-group": {"policy-group-list": [entry]}},
+                      rollback={"method": "DELETE", "path": path, "params": {}, "body": None})
+            s["pre"] = _pre("absent", path)
+            steps.append(s)
             ctx["profiles"][_op_key(profile_type, name, {})] = entry
         elif action in ("update", "upsert"):
             if current is None:
@@ -1539,6 +1681,7 @@ def _build_op(op: dict, ctx: dict) -> tuple[list[dict], list[str], str]:
                                 "body": {"policy-group": {"policy-group-list": [
                                     {"name": name, "position": current.get("position")}]}}})
             s["diff"] = [f"~ position: {current.get('position')} -> {entry['position']}"]
+            s["pre"] = _pre("fields", path, fields={"position": current.get("position")})
             steps.append(s)
             ctx["profiles"][_op_key(profile_type, name, {})] = entry
         elif action == "create":
@@ -1548,9 +1691,11 @@ def _build_op(op: dict, ctx: dict) -> tuple[list[dict], list[str], str]:
                 raise CentralError(f"'{name}' is not in the policy group")
             if name.startswith("sys_") or name == "System Default GW Policy":
                 raise CentralError("System entries may not be removed")
-            steps.append(_step("delete", f"Remove '{name}' from the policy group", "DELETE", path,
-                               rollback={"method": "PATCH", "path": group_path, "params": {},
-                                         "body": {"policy-group": {"policy-group-list": [dict(current)]}}}))
+            s = _step("delete", f"Remove '{name}' from the policy group", "DELETE", path,
+                      rollback={"method": "PATCH", "path": group_path, "params": {},
+                                "body": {"policy-group": {"policy-group-list": [dict(current)]}}})
+            s["pre"] = _pre("hash", path, hash=_state_hash(current))
+            steps.append(s)
             ctx["profiles"][_op_key(profile_type, name, {})] = None
         notes.append("The policy group is one GLOBAL list for every device. Only this entry is sent; "
                      "after applying, check with central_config_list('policy-groups') that the other entries are intact.")
@@ -1567,8 +1712,10 @@ def _build_op(op: dict, ctx: dict) -> tuple[list[dict], list[str], str]:
         if not body:
             raise CentralError(f"body is required to create {label}")
         method = "PATCH" if singleton and not name else "POST"
-        steps.append(_step("create", f"Create {label}", method, path, body=body, params=params,
-                           rollback={"method": "DELETE", "path": path, "params": params, "body": None}))
+        s = _step("create", f"Create {label}", method, path, body=body, params=params,
+                  rollback={"method": "DELETE", "path": path, "params": params, "body": None})
+        s["pre"] = _pre("absent", path, params)
+        steps.append(s)
         ctx["profiles"][k] = body
         if scope:
             sc = _resolve_scope(scope)
@@ -1588,6 +1735,7 @@ def _build_op(op: dict, ctx: dict) -> tuple[list[dict], list[str], str]:
                       rollback={"method": "PATCH", "path": path, "params": params,
                                 "body": {kk: current[kk] for kk in body if kk in current}})
             s["diff"] = d
+            s["pre"] = _pre("fields", path, params, fields={kk: current.get(kk) for kk in body})
             steps.append(s)
             merged = dict(current)
             merged.update(body)
@@ -1624,6 +1772,7 @@ def _build_op(op: dict, ctx: dict) -> tuple[list[dict], list[str], str]:
                 notes.append(f"{label} is used by {len(linked)} scope(s); it is unassigned before it is deleted.")
         s = _step("delete", f"Delete {label}", "DELETE", path, params=params)
         s["backup"] = current
+        s["pre"] = _pre("hash", path, params, hash=_state_hash(current))
         steps.append(s)
         ctx["profiles"][k] = None
         notes.append(f"Deleting {label} CANNOT be rolled back automatically. The old configuration is kept in the "
@@ -2444,7 +2593,29 @@ def central_config_plans() -> str:
     now = time.time()
     with _plans_lock:
         live = [_plan_view(k) for k, v in _plans.items() if v["expires"] > now and not v["applied"]]
-    return json.dumps({"write_mode": WRITE_ENABLED, "plans": live}, ensure_ascii=False)
+    return json.dumps({"write_mode": WRITE_ENABLED, "approval": APPROVAL_MODE, "plans": live}, ensure_ascii=False)
+
+
+@mcp.tool(annotations=READ_ONLY)
+def central_whoami() -> str:
+    """Which Central this server is connected to: API gateway, GreenLake workspace id (from the access token),
+    the pinned workspace(s), write mode and approval mode. Call it before any configuration work."""
+    try:
+        ws = _workspace()
+    except (CentralError, httpx.HTTPError) as e:
+        return _err(e)
+    pinned = sorted(EXPECTED_WORKSPACES)
+    allowed = bool(ws["workspace_id"]) and (ws["workspace_id"] in EXPECTED_WORKSPACES or (MOCK and not pinned))
+    return json.dumps({
+        "base_url": "mock" if MOCK else BASE_URL,
+        "workspace_id": ws["workspace_id"],
+        "workspace_claim": ws["claim"],
+        **({"token_claim_keys": ws["claim_keys"]} if not ws["workspace_id"] else {}),
+        "pinned_workspaces": pinned,
+        "writes_allowed_here": WRITE_ENABLED and allowed,
+        "write_mode": WRITE_ENABLED,
+        "approval_mode": APPROVAL_MODE,
+    }, ensure_ascii=False)
 
 
 # --- Tool: apply (the only tool that writes to Central) ---
@@ -2504,11 +2675,13 @@ def _execute_plan(plan_id: str, plan: dict) -> dict:
                 except (CentralError, httpx.HTTPError) as re_:
                     rolled.append({"step": prev["description"], "rollback": f"FAILED: {str(re_)[:300]}"})
             _audit({"time": started, "plan_id": plan_id, "title": plan["title"], "result": "FAILED",
+                    "workspace": run.get("workspace"), "approved_by": run.get("approved_by"),
                     "steps": plan["steps"], "results": results, "rollback": rolled})
             out = {"plan_id": plan_id, "result": "FAILED", "results": results, "rollback": rolled}
             run.update(state="FAILED", current=None, outcome=out)
             return out
     _audit({"time": started, "plan_id": plan_id, "title": plan["title"], "result": "OK",
+            "workspace": run.get("workspace"), "approved_by": run.get("approved_by"),
             "steps": plan["steps"], "results": results})
     out = {"plan_id": plan_id, "result": "OK", "title": plan["title"], "results": results,
            "audit_log": str(AUDIT_LOG)}
@@ -2524,35 +2697,188 @@ def _run_safely(plan_id: str, plan: dict) -> None:
                                                                      "error": str(e)[:600]})
 
 
-@mcp.tool(annotations=WRITE_TOOL)
-def central_config_apply(plan_id: str) -> str:
-    """WRITES to Aruba Central: executes a plan the user has EXPLICITLY approved in the chat.
+def _check_preconditions(plan: dict) -> dict:
+    """Re-read what each step depends on and compare it with the state the plan was built on.
 
-    Never call this tool without the user's approval of that plan_id. Steps run in order; if one
-    fails, the previous steps are rolled back automatically where possible. Large plans (more steps than
-    CENTRAL_APPLY_SYNC_MAX_STEPS, default 25) run in the background: the answer is RUNNING, then poll
-    central_config_apply_status(plan_id) until it reports OK or FAILED.
+    Only the first step that touches an object is checked: later steps in the same plan build on it.
+    """
+    problems: list[str] = []
+    seen: set[str] = set()
+    checked = unchecked = 0
+    assigns: list[dict] | None = None
+    for s in plan["steps"]:
+        pre = s.get("pre")
+        if not pre:
+            unchecked += 1
+            continue
+        if pre["key"] in seen:
+            continue
+        seen.add(pre["key"])
+        checked += 1
+        if pre["kind"] == "assignment":
+            if assigns is None:
+                assigns = _assignments()
+            now = any(str(a.get("scope-id")) == pre["scope_id"] and a.get("device-function") == pre["device_function"]
+                      and a.get("profile-type") == pre["profile_type"]
+                      and str(a.get("profile-instance", "")) == pre["name"] for a in assigns)
+            if now != pre["expect"]:
+                problems.append(f"{s['description']}: the assignment {'was added' if now else 'was removed'} meanwhile")
+            continue
+        live = _get_path(pre["path"], pre["params"])
+        if pre["kind"] == "absent" and live is not None:
+            problems.append(f"{s['description']}: it was created meanwhile")
+        elif pre["kind"] == "fields":
+            if live is None:
+                problems.append(f"{s['description']}: it was deleted meanwhile")
+            else:
+                changed = [k for k, v in pre["fields"].items() if _state_hash(live.get(k)) != _state_hash(v)]
+                if changed:
+                    problems.append(f"{s['description']}: changed meanwhile ({', '.join(changed)})")
+        elif pre["kind"] == "hash" and (live is None or _state_hash(live) != pre["hash"]):
+            problems.append(f"{s['description']}: it {'was deleted' if live is None else 'changed'} meanwhile")
+    return {"problems": problems, "checked": checked, "not_checked": unchecked}
+
+
+class _Approval(BaseModel):
+    approve: bool = Field(default=False, description="Tick to write this plan to Aruba Central")
+
+
+def _elicitation_supported(ctx: Any) -> bool:
+    try:
+        sess = ctx.session
+    except Exception:
+        return False
+    caps = getattr(sess, "client_capabilities", None)
+    if caps is None:
+        caps = getattr(getattr(sess, "client_params", None), "capabilities", None)
+    return getattr(caps, "elicitation", None) is not None
+
+
+def _approval_file_problem(plan_id: str, plan: dict) -> str | None:
+    """None when approve.py approved exactly this plan, else the reason it did not."""
+    f = APPROVAL_DIR / f"{plan_id}.json"
+    if not f.exists():
+        return "no approval yet"
+    try:
+        a = json.loads(f.read_text())
+    except (OSError, ValueError):
+        return "the approval file is unreadable"
+    if a.get("plan_id") != plan_id or a.get("hash") != plan["hash"]:
+        return "the approval does not match this plan"
+    if float(a.get("approved_at", 0)) < plan["created"]:
+        return "the approval is older than the plan"
+    return None
+
+
+def _approval_message(plan_id: str, plan: dict, ws: str) -> str:
+    lines = [f"Apply plan {plan_id} to Aruba Central?", f"Workspace: {ws}", f"Title: {plan['title']}",
+             f"{len(plan['steps'])} step(s):"]
+    lines += [f"  {i + 1}. {s['description']}" for i, s in enumerate(plan["steps"][:15])]
+    if len(plan["steps"]) > 15:
+        lines.append(f"  ... and {len(plan['steps']) - 15} more (see the plan in the chat)")
+    if plan["notes"]:
+        lines.append(f"{len(plan['notes'])} note(s) in the plan; read them first.")
+    return "\n".join(lines)
+
+
+async def _human_approval(ctx: Any, plan_id: str, plan: dict, ws: str) -> tuple[bool, str]:
+    """Approval the model cannot give itself. Returns (approved, how or why not)."""
+    if APPROVAL_MODE == "chat":
+        return True, "chat (CENTRAL_APPROVAL_MODE=chat, lab only)"
+    if APPROVAL_MODE in ("auto", "file") and _approval_file_problem(plan_id, plan) is None:
+        return True, "approve.py"
+    if APPROVAL_MODE in ("auto", "elicit") and _elicitation_supported(ctx):
+        try:
+            res = await ctx.elicit(message=_approval_message(plan_id, plan, ws), schema=_Approval)
+        except Exception as e:  # the client claimed support but the prompt failed
+            log(f"Approval prompt failed: {e}")
+            if APPROVAL_MODE == "elicit":
+                return False, f"the approval prompt failed ({str(e)[:200]})"
+        else:
+            if res.action == "accept" and getattr(res.data, "approve", False):
+                return True, "approval prompt"
+            return False, f"not approved in the approval prompt ({res.action})"
+    if APPROVAL_MODE == "elicit":
+        return False, ("this MCP client cannot show an approval prompt (elicitation); "
+                       "use CENTRAL_APPROVAL_MODE=auto or file")
+    return False, ("waiting for the user to approve it outside the chat. Ask them to run this in a terminal, "
+                   f"then call central_config_apply again: {_approve_cmd(plan_id)}")
+
+
+@mcp.tool(annotations=WRITE_TOOL)
+async def central_config_apply(plan_id: str, ctx: Context) -> str:
+    """WRITES to Aruba Central: executes a plan after the user approves it outside the chat.
+
+    Call it only when the user wants to go ahead with that plan_id. Before anything is written the server
+    checks, in order: write mode is on, the connected workspace is a pinned one, the user approved this exact
+    plan (approval prompt or approve.py; your own confirmation does not count), and Central still looks the way
+    it did when the plan was built. NOT_APPROVED, STALE or an error is final for this call: report it.
+    Steps run in order; if one fails, the previous steps are rolled back where possible. Plans with more steps
+    than CENTRAL_APPLY_SYNC_MAX_STEPS (default 25) run in the background: poll central_config_apply_status.
     """
     if not WRITE_ENABLED:
         return _err(CentralError(
-            "Write mode is off because CENTRAL_WRITE_ENABLED=0 in the MCP server env (claude_desktop_config.json). "
-            "Remove or change it, then restart Claude Desktop."))
+            "Write mode is off (the default). Set CENTRAL_WRITE_ENABLED=1 in the MCP server env "
+            "(claude_desktop_config.json, or run setup.sh --live), then restart Claude Desktop."))
     with _plans_lock:
         plan = _plans.get(plan_id)
         if not plan or plan["expires"] < time.time():
             return _err(CentralError(f"Plan not found or expired ({PLAN_TTL // 60} minutes). Build a new plan."))
         if plan["applied"]:
             return _err(CentralError("This plan has already been applied"))
-        plan["applied"] = True
-        _runs[plan_id] = {"state": "RUNNING", "results": [], "current": None, "outcome": None,
-                          "total": len(plan["steps"]),
-                          "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-    if len(plan["steps"]) <= APPLY_SYNC_MAX_STEPS:
-        return json.dumps(_execute_plan(plan_id, plan), ensure_ascii=False)
-    threading.Thread(target=_run_safely, args=(plan_id, plan), daemon=True).start()
-    return json.dumps({"plan_id": plan_id, "result": "RUNNING", "steps": len(plan["steps"]),
-                       "next": f"Poll central_config_apply_status(plan_id='{plan_id}') every 15-30 s until the "
-                               "result is OK or FAILED. Do not start another apply meanwhile."}, ensure_ascii=False)
+        if plan.get("busy"):
+            return _err(CentralError("This plan is already waiting for approval or being checked"))
+        plan["busy"] = True
+    try:
+        try:
+            ws = await anyio.to_thread.run_sync(_check_workspace)
+        except (CentralError, httpx.HTTPError) as e:
+            _audit({"time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "plan_id": plan_id,
+                    "title": plan["title"], "result": "REFUSED", "reason": str(e)[:300]})
+            return _err(e)
+        if plan.get("workspace") and plan["workspace"] != ws:
+            return _err(CentralError(f"The plan was built on workspace {plan['workspace']} but the server is now "
+                                     f"connected to {ws}. Build a new plan."))
+        approved, how = await _human_approval(ctx, plan_id, plan, ws)
+        if not approved:
+            return json.dumps({"plan_id": plan_id, "result": "NOT_APPROVED", "reason": how}, ensure_ascii=False)
+        try:
+            pre = await anyio.to_thread.run_sync(_check_preconditions, plan)
+        except (CentralError, httpx.HTTPError) as e:
+            return _err(CentralError(f"Could not re-check Central before applying, nothing was written: {e}"))
+        if pre["problems"]:
+            with _plans_lock:
+                plan["expires"] = 0
+            _audit({"time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "plan_id": plan_id,
+                    "title": plan["title"], "result": "STALE", "workspace": ws, "approved_by": how,
+                    "problems": pre["problems"]})
+            return json.dumps({"plan_id": plan_id, "result": "STALE", "problems": pre["problems"][:20],
+                               "next": "Central changed since this plan was built; nothing was written. Build a "
+                                       "new plan, show it to the user and get a new approval."}, ensure_ascii=False)
+        with _plans_lock:
+            if plan["applied"]:
+                return _err(CentralError("This plan has already been applied"))
+            plan["applied"] = True
+            _runs[plan_id] = {"state": "RUNNING", "results": [], "current": None, "outcome": None,
+                              "total": len(plan["steps"]), "workspace": ws, "approved_by": how,
+                              "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        try:
+            (APPROVAL_DIR / f"{plan_id}.json").unlink(missing_ok=True)
+        except OSError:
+            pass
+        if len(plan["steps"]) <= APPLY_SYNC_MAX_STEPS:
+            out = await anyio.to_thread.run_sync(_execute_plan, plan_id, plan)
+            out["approved_by"], out["preconditions_checked"] = how, pre["checked"]
+            return json.dumps(out, ensure_ascii=False)
+        threading.Thread(target=_run_safely, args=(plan_id, plan), daemon=True).start()
+        return json.dumps({"plan_id": plan_id, "result": "RUNNING", "steps": len(plan["steps"]),
+                           "approved_by": how, "preconditions_checked": pre["checked"],
+                           "next": f"Poll central_config_apply_status(plan_id='{plan_id}') every 15-30 s until the "
+                                   "result is OK or FAILED. Do not start another apply meanwhile."},
+                          ensure_ascii=False)
+    finally:
+        with _plans_lock:
+            plan["busy"] = False
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -2701,6 +3027,13 @@ def central_hub_summary() -> str:
 
 
 def main() -> None:
+    if "--workspace-id" in sys.argv:  # used by setup.sh / setup.ps1 to pin the workspace
+        try:
+            print(_workspace()["workspace_id"] or "")
+        except (CentralError, httpx.HTTPError) as e:
+            log(f"Could not read the workspace id: {e}")
+            print("")
+        return
     if MOCK:
         log("Running in MOCK mode (dummy data, not connected to Central)")
     elif not (BASE_URL and CLIENT_ID and CLIENT_SECRET):

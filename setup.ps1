@@ -19,7 +19,9 @@
   (only when SSL inspection is used and its root CA is not in the Windows certificate store).
 
   The Claude Desktop config is backed up before it is changed. Other MCP servers, and the
-  CENTRAL_HUB_* / CENTRAL_WRITE_ENABLED / CENTRAL_STREAM_* settings of this one, are kept.
+  CENTRAL_HUB_* / CENTRAL_STREAM_* / CENTRAL_APPROVAL_MODE settings of this one, are kept.
+  -Live asks whether to allow configuration changes (default: no, read-only) and pins the server
+  to the GreenLake workspace of the credentials you enter (CENTRAL_EXPECTED_WORKSPACE).
   Both config locations are handled: the standard installer (%APPDATA%\Claude) and the
   Microsoft Store / WinGet / MSIX install (%LOCALAPPDATA%\Packages\Claude_*\LocalCache\Roaming\Claude).
 
@@ -144,7 +146,7 @@ try {
 # 4. Credentials (live mode)
 # ---------------------------------------------------------------------------
 
-$BaseUrl = ""; $ClientId = ""; $ClientSecret = ""
+$BaseUrl = ""; $ClientId = ""; $ClientSecret = ""; $Write = "0"; $WsId = ""
 $CaBundle = if ($env:CENTRAL_CA_BUNDLE) { $env:CENTRAL_CA_BUNDLE } else { "" }
 
 if ($Live) {
@@ -170,6 +172,18 @@ if ($Live) {
     if ($CaBundle) { $env:CENTRAL_CA_BUNDLE = $CaBundle }
     try {
         Invoke-Checked $VenvPy @((Join-Path $Dir "selftest.py"), "--live") "Connection test"
+        $WsId = (& $VenvPy (Join-Path $Dir "server.py") --workspace-id 2>$null | Select-Object -Last 1)
+        if ($WsId) { $WsId = $WsId.Trim() }
+        if ($WsId) {
+            Write-Host "    These credentials belong to GreenLake workspace: $WsId"
+        } else {
+            Write-Host "    WARNING: could not read the workspace id from the access token. Writes stay refused until" -ForegroundColor Yellow
+            Write-Host "    CENTRAL_EXPECTED_WORKSPACE (and if needed CENTRAL_WORKSPACE_CLAIM) is set by hand." -ForegroundColor Yellow
+        }
+        Write-Host "    Write mode lets Claude change configuration in this workspace, after you approve each plan."
+        $ans = Read-Host "Allow configuration changes in this workspace? [y/N]"
+        if ($ans -match '^[Yy]') { $Write = "1"; Write-Host "    Write mode: ON, pinned to workspace $WsId" }
+        else { Write-Host "    Write mode: OFF (read-only)" }
     } finally {
         Remove-Item Env:CENTRAL_BASE_URL, Env:CENTRAL_CLIENT_ID, Env:CENTRAL_CLIENT_SECRET -ErrorAction SilentlyContinue
     }
@@ -208,16 +222,25 @@ for cfg_path in [p for p in os.environ["CONFIGS"].split("|") if p]:
             raw = f.read().strip()
         cfg = json.loads(raw) if raw else {}
     old_env = ((cfg.get("mcpServers") or {}).get("aruba-central") or {}).get("env") or {}
-    # keep settings this script does not manage (Central Hub tools, write switch, stream options)
+    # keep settings this script does not manage (Central Hub tools, stream options, approval mode)
     env = {k: v for k, v in old_env.items()
-           if k.startswith(("CENTRAL_HUB_", "CENTRAL_STREAM_")) or k == "CENTRAL_WRITE_ENABLED"}
+           if k.startswith(("CENTRAL_HUB_", "CENTRAL_STREAM_"))
+           or k in ("CENTRAL_APPROVAL_MODE", "CENTRAL_WORKSPACE_CLAIM")}
     if live:
         env.update({
             "CENTRAL_BASE_URL": os.environ["BASE_URL"],
             "CENTRAL_CLIENT_ID": os.environ["CID"],
             "CENTRAL_CLIENT_SECRET": os.environ["CSECRET"],
         })
+        # new credentials: write mode as answered now, pinned to their workspace
+        if os.environ.get("WRITE") == "1":
+            env["CENTRAL_WRITE_ENABLED"] = "1"
+        if os.environ.get("WS_ID"):
+            env["CENTRAL_EXPECTED_WORKSPACE"] = os.environ["WS_ID"]
     else:
+        for k in ("CENTRAL_WRITE_ENABLED", "CENTRAL_EXPECTED_WORKSPACE"):
+            if k in old_env and old_env.get("CENTRAL_MOCK") == "1":
+                env[k] = old_env[k]
         env["CENTRAL_MOCK"] = "1"
     if os.environ.get("CA_BUNDLE"):
         env["CENTRAL_CA_BUNDLE"] = os.environ["CA_BUNDLE"]
@@ -265,10 +288,11 @@ $tmp = Join-Path ([IO.Path]::GetTempPath()) ("aruba-central-mcp-setup-" + [guid]
 [IO.File]::WriteAllText($tmp, $pyScript, (New-Object Text.UTF8Encoding($false)))
 
 $envNames = @("DIR", "MODE", "CONFIGS", "BASE_URL", "CID", "CSECRET", "CA_BUNDLE",
-              "STREAM", "STATE_DIR", "LOG", "ENV_FILE", "LAUNCHER")
+              "STREAM", "STATE_DIR", "LOG", "ENV_FILE", "LAUNCHER", "WRITE", "WS_ID")
 $env:DIR = $Dir; $env:MODE = $Mode; $env:CONFIGS = ($configs -join "|")
 $env:BASE_URL = $BaseUrl; $env:CID = $ClientId; $env:CSECRET = $ClientSecret; $env:CA_BUNDLE = $CaBundle
 $env:STREAM = if ($Stream) { "1" } else { "0" }
+$env:WRITE = $Write; $env:WS_ID = $WsId
 $env:STATE_DIR = $StateDir; $env:LOG = $Log; $env:ENV_FILE = $EnvFile; $env:LAUNCHER = $Launcher
 try {
     Invoke-Checked $VenvPy @($tmp) "Updating the Claude Desktop config"

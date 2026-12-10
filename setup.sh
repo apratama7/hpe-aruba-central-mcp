@@ -13,7 +13,9 @@
 #           (when SSL inspection is used and its root CA is not in the Keychain)
 #
 # The Claude Desktop config is backed up before it is changed. Other MCP servers, and the
-# CENTRAL_HUB_* / CENTRAL_WRITE_ENABLED / CENTRAL_STREAM_* settings of this one, are kept.
+# CENTRAL_HUB_* / CENTRAL_STREAM_* / CENTRAL_APPROVAL_MODE settings of this one, are kept.
+# --live asks whether to allow configuration changes (default: no, read-only) and pins the server
+# to the GreenLake workspace of the credentials you enter (CENTRAL_EXPECTED_WORKSPACE).
 
 set -euo pipefail
 
@@ -78,7 +80,7 @@ echo "==> Self-test"
 CENTRAL_MOCK=1 "$DIR/.venv/bin/python" "$DIR/selftest.py"
 
 # 4. Credentials (live mode)
-BASE_URL="" ; CID="" ; CSECRET=""
+BASE_URL="" ; CID="" ; CSECRET="" ; WRITE=0 ; WS_ID=""
 CA_BUNDLE="${CENTRAL_CA_BUNDLE:-}"
 if [[ "$MODE" == "live" ]]; then
   read -r -p "CENTRAL_BASE_URL [https://in1.api.central.arubanetworks.com]: " BASE_URL
@@ -96,6 +98,18 @@ if [[ "$MODE" == "live" ]]; then
   CENTRAL_BASE_URL="$BASE_URL" CENTRAL_CLIENT_ID="$CID" CENTRAL_CLIENT_SECRET="$CSECRET" \
   CENTRAL_CA_BUNDLE="$CA_BUNDLE" \
     "$DIR/.venv/bin/python" "$DIR/selftest.py" --live
+  WS_ID="$(CENTRAL_BASE_URL="$BASE_URL" CENTRAL_CLIENT_ID="$CID" CENTRAL_CLIENT_SECRET="$CSECRET" \
+    CENTRAL_CA_BUNDLE="$CA_BUNDLE" "$DIR/.venv/bin/python" "$DIR/server.py" --workspace-id 2>/dev/null || true)"
+  if [[ -n "$WS_ID" ]]; then
+    echo "    These credentials belong to GreenLake workspace: $WS_ID"
+  else
+    echo "    WARNING: could not read the workspace id from the access token. Writes stay refused until"
+    echo "    CENTRAL_EXPECTED_WORKSPACE (and if needed CENTRAL_WORKSPACE_CLAIM) is set by hand."
+  fi
+  echo "    Write mode lets Claude change configuration in this workspace, after you approve each plan."
+  read -r -p "Allow configuration changes in this workspace? [y/N]: " WRITE_ANS
+  [[ "$WRITE_ANS" =~ ^[Yy] ]] && WRITE=1
+  if [[ "$WRITE" == "1" ]]; then echo "    Write mode: ON, pinned to workspace ${WS_ID:-<not set>}"; else echo "    Write mode: OFF (read-only)"; fi
 fi
 
 # 5. Register with Claude Desktop + (optional) write the collector plist
@@ -104,6 +118,7 @@ mkdir -p "$(dirname "$CONFIG")"
 cp "$CONFIG" "$CONFIG.bak.$(date +%Y%m%d-%H%M%S)"
 
 MODE="$MODE" DIR="$DIR" BASE_URL="$BASE_URL" CID="$CID" CSECRET="$CSECRET" CA_BUNDLE="$CA_BUNDLE" \
+WRITE="$WRITE" WS_ID="$WS_ID" \
 CONFIG="$CONFIG" STREAM="$STREAM" PLIST="$PLIST" LABEL="$LABEL" LOG="$LOG" \
 "$DIR/.venv/bin/python" - <<'PYEOF'
 import json, os, plistlib
@@ -113,16 +128,25 @@ with open(cfg_path) as f:
 cfg = json.loads(raw) if raw else {}
 d = os.environ["DIR"]
 old_env = (cfg.get("mcpServers", {}).get("aruba-central") or {}).get("env") or {}
-# keep settings this script does not manage (Central Hub tools, write switch, stream options)
+# keep settings this script does not manage (Central Hub tools, stream options, approval mode)
 env = {k: v for k, v in old_env.items()
-       if k.startswith(("CENTRAL_HUB_", "CENTRAL_STREAM_")) or k == "CENTRAL_WRITE_ENABLED"}
+       if k.startswith(("CENTRAL_HUB_", "CENTRAL_STREAM_"))
+       or k in ("CENTRAL_APPROVAL_MODE", "CENTRAL_WORKSPACE_CLAIM")}
 if os.environ["MODE"] == "live":
     env.update({
         "CENTRAL_BASE_URL": os.environ["BASE_URL"],
         "CENTRAL_CLIENT_ID": os.environ["CID"],
         "CENTRAL_CLIENT_SECRET": os.environ["CSECRET"],
     })
+    # new credentials: write mode as answered now, pinned to their workspace
+    if os.environ["WRITE"] == "1":
+        env["CENTRAL_WRITE_ENABLED"] = "1"
+    if os.environ.get("WS_ID"):
+        env["CENTRAL_EXPECTED_WORKSPACE"] = os.environ["WS_ID"]
 else:
+    for k in ("CENTRAL_WRITE_ENABLED", "CENTRAL_EXPECTED_WORKSPACE"):
+        if k in old_env and old_env.get("CENTRAL_MOCK") == "1":
+            env[k] = old_env[k]
     env["CENTRAL_MOCK"] = "1"
 if os.environ.get("CA_BUNDLE"):
     env["CENTRAL_CA_BUNDLE"] = os.environ["CA_BUNDLE"]

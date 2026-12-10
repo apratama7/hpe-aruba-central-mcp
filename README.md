@@ -9,9 +9,9 @@ events, troubleshoot with real-time stream data, and change configuration throug
   gateways (VLAN, STP, port profiles, LAG/LACP, VSX, VSF, VRF, static routes, OSPF, BGP, route maps, EVPN, VRRP,
   DHCP pool/relay/snooping, NTP, DNS, AAA, RADIUS/TACACS, UBT, admin users, roles and policies, SSIDs, MPSK, ...),
   device-level (LOCAL) profiles, and assignments to Global /
-  sites / device groups) only go through **plan → explicit approval in the chat → apply**. Write mode is on by
-  default; set `CENTRAL_WRITE_ENABLED=0` for a read-only server. There are no tools to reboot devices or disconnect
-  clients.
+  sites / device groups) only go through **plan → human approval outside the chat → apply**. The server is
+  **read-only by default**; writing needs `CENTRAL_WRITE_ENABLED=1` and a pinned workspace (see *Guardrails*).
+  There are no tools to reboot devices or disconnect clients.
 - **Streaming tools** (optional) need devices with an **Advanced** license; see *Streaming API*.
 - **Central Hub tools** (optional) read findings and fix plans from a Central Hub server; see *Central Hub*.
 
@@ -44,11 +44,12 @@ events, troubleshoot with real-time stream data, and change configuration throug
 | `central_mpsk_plan_create` | (plan only) | Plan an MPSK SSID (Central NAC) with one role per VLAN |
 | `central_mpsk_plan_add` | (plan only) | Plan adding Named MPSK keys to an MPSK SSID |
 | `central_config_plan` | (plan only) | Plan create / update / upsert / delete of any profile, or assign / unassign |
-| `central_config_plan_batch` | (plan only) | Plan up to 300 operations as one plan (e.g. a whole LLD), one approval, rollback across all |
+| `central_config_plan_batch` | (plan only) | Plan up to 500 operations as one plan (e.g. a whole LLD), one approval, rollback across all |
 | `central_site_plan_create` | `network-config/v1/sites` | Plan creating sites (scopes) in an empty Central, with rollback |
 | `central_config_raw_plan` | (plan only) | Plan a raw `network-config/` call (sites, device groups, persona assignment, ...) |
 | `central_config_plans` | (memory) | Plans waiting for approval |
-| `central_config_apply` | POST/PATCH/DELETE `network-config/...` | **The only tool that writes.** Runs an approved plan; plans over 25 steps run in the background |
+| `central_whoami` | access token | Connected API gateway and GreenLake workspace, pinned workspace(s), write and approval mode |
+| `central_config_apply` | POST/PATCH/DELETE `network-config/...` | **The only tool that writes.** Checks write mode, workspace pin, human approval and the current state, then runs the plan; plans over 25 steps run in the background |
 | `central_config_apply_status` | (memory) | Progress of a background apply: step n of N, then OK or FAILED with rollback |
 | `central_show_commands` | `network-troubleshooting/v1/{type}/{sn}/showCommands` | Run up to 20 `show` commands on a device, e.g. to validate a push |
 | `central_config_audit` | local audit log | Latest applies, errors and rollbacks |
@@ -69,7 +70,8 @@ events, troubleshoot with real-time stream data, and change configuration throug
    (APAC-1). Other clusters: `jp1`, `au1`, `us1`/`us2`/`us4`/`us5`/`us6`, `de1`/`de2`/`de3`, `gb1`, `ca1`, `ae1`.
 
 API credentials have the permissions of the user who created them. For monitoring only, create them from a
-read-only user (or set `CENTRAL_WRITE_ENABLED=0`).
+read-only user; the server is read-only by default anyway. For production, use separate credentials for
+monitoring (read-only role) and for change windows (write role), and enable write mode only with the latter.
 
 ## Quick setup (macOS)
 
@@ -289,8 +291,9 @@ server) or `guess` (name derived from the UI; confirm with `central_config_disco
 3. Claude builds **one** plan with `central_config_plan_batch`. Later operations see the planned result of earlier
    ones, so "create VLAN 10, then assign it" works in one batch. Invalid operations are reported all at once and
    nothing is planned.
-4. You review the steps and diffs and approve the plan id.
-5. `central_config_apply` runs the steps in order. If one fails, everything already done is rolled back.
+4. You review the steps and diffs, and approve the plan outside the chat (approval prompt or `approve.py`).
+5. `central_config_apply` re-checks Central, then runs the steps in order. If one fails, everything already done is
+   rolled back (deletes excepted, see *Guardrails*).
 
 Keep a batch to one logical change (for example one site or one layer) so that the review stays readable.
 A batch holds up to 500 operations. Plans with more than 25 steps (`CENTRAL_APPLY_SYNC_MAX_STEPS`) are applied in the
@@ -317,15 +320,70 @@ The model is the same as [pycentral](https://github.com/aruba/pycentral): New Ce
 
 ### The guarded flow
 
-1. **Plan** (`central_wlan_plan_create`, `central_mpsk_plan_create`, `central_mpsk_plan_add`, `central_config_plan`):
-   validates the input, reads the current state in Central and builds the steps + diff. **Nothing is written.**
-   A plan is valid for 60 minutes (`CENTRAL_PLAN_TTL_MINUTES`).
-2. Claude shows the plan (steps, scope, diff) in the chat and **asks for approval**.
-3. **Apply** (`central_config_apply(plan_id)`): only after the user approves. Claude Desktop also shows a permission
-   prompt for this tool (it is marked destructive).
+1. **Plan** (`central_wlan_plan_create`, `central_mpsk_plan_create`, `central_mpsk_plan_add`, `central_config_plan`,
+   `central_config_plan_batch`, ...): validates the input, reads the current state in Central and builds the steps +
+   diff. **Nothing is written.** A plan is valid for 60 minutes (`CENTRAL_PLAN_TTL_MINUTES`) and can be applied once.
+2. Claude shows the plan (steps, scope, diff) in the chat.
+3. **Apply** (`central_config_apply(plan_id)`). Before anything is written the server checks, in this order:
+   1. write mode is on (`CENTRAL_WRITE_ENABLED=1`);
+   2. the connected GreenLake workspace is a pinned one (`CENTRAL_EXPECTED_WORKSPACE`), and the same one the plan
+      was built on;
+   3. **a person approved this exact plan outside the chat** (see *Approval*). An approval typed in the chat does not
+      count, because the model could produce it itself;
+   4. **Central still looks the way it did when the plan was built**: every object the plan touches is read again
+      (exists / does not exist, the fields being changed, the full content of what is deleted, assignments). If
+      anything changed meanwhile the plan is refused as `STALE` and nothing is written.
 4. Steps run in order. If one fails, the steps already done are **rolled back automatically** (create → delete,
-   assign → unassign, update → old values). A delete cannot be rolled back; the old content is kept in the audit log.
-5. Every apply is written to `~/.aruba-central-mcp/write-audit.jsonl` (passphrases/secrets masked).
+   assign → unassign, update → old values of the changed fields). A delete is not rolled back; the old content is
+   kept in the plan and the audit log.
+5. Every apply, refusal and rollback is written to `~/.aruba-central-mcp/write-audit.jsonl` with the workspace and
+   how the plan was approved (secrets masked).
+
+### Approval
+
+`CENTRAL_APPROVAL_MODE` decides how a person approves a plan:
+
+| Mode | How |
+|---|---|
+| `auto` (default) | The app shows an approval prompt (MCP *elicitation*) if it supports one; otherwise the server waits for `approve.py` |
+| `elicit` | Only the approval prompt; refused if the app has no prompt support |
+| `file` | Only `approve.py` in a terminal |
+| `chat` | Trust the approval in the chat. **Lab / demo only**: nothing stops the model approving by itself |
+
+With `approve.py`, Claude tells you the command when you ask it to apply:
+
+```bash
+~/projects/hpe-aruba-central-mcp/.venv/bin/python ~/projects/hpe-aruba-central-mcp/approve.py            # list plans waiting
+~/projects/hpe-aruba-central-mcp/.venv/bin/python ~/projects/hpe-aruba-central-mcp/approve.py P-1A2B3C   # review and approve
+```
+
+It prints the plan (steps, diffs, notes) and asks you to type the plan id. It refuses to run without a terminal, so a
+tool call cannot approve by itself. The approval is bound to the exact plan content (hash) and is used once.
+Then tell Claude to apply the plan again.
+
+### Guardrails and their limits
+
+| Guardrail | Setting |
+|---|---|
+| Read-only unless enabled | `CENTRAL_WRITE_ENABLED=1` (default off) |
+| Writes only to pinned workspace(s), read from the access token | `CENTRAL_EXPECTED_WORKSPACE` (set by `setup.sh --live`) |
+| Approval outside the chat, bound to the plan content, single use | `CENTRAL_APPROVAL_MODE` |
+| State re-check at apply time (no lost updates) | always on |
+| Plan expiry, single use | `CENTRAL_PLAN_TTL_MINUTES` |
+| Rollback of completed steps when a step fails | always on |
+| Audit log of every apply / refusal | `CENTRAL_WRITE_AUDIT` |
+| Path allow-lists (GET: monitoring prefixes; raw writes: `network-config/` only), input validation | always on |
+
+Known limits:
+
+- **Anything that can write files in your home folder can forge an approval file** (for example an agent with
+  shell access). Use `CENTRAL_APPROVAL_MODE=elicit` with an app that supports approval prompts where that matters.
+- The workspace id is read from the access token claims (`platform_customer_id`, then `hpe_workspace_id` and similar; override with
+  `CENTRAL_WORKSPACE_CLAIM`). `central_whoami` shows what the server sees; check it once against GreenLake.
+- Deletes are not rolled back automatically; updates restore the old values of the changed fields only.
+- Steps from `central_config_raw_plan` and the site / SSID / MPSK planners are not all covered by the state
+  re-check; the apply result says how many objects were checked.
+- Test every new kind of change in a lab workspace first.
 
 Passphrases, shared secrets and keys are **never shown** in tool output, except `central_mpsk_list(reveal=True)`
 when the user explicitly asks for MPSK passphrases.
@@ -344,17 +402,19 @@ in the **policy group** (`policy-groups`, one ordered global list) before it can
 Central's PATCH merges list items by key (e.g. `position`): fields not named in a new item keep their old value. Name
 every field explicitly and check the profile with `central_config_get` after applying.
 
-### Turning it off
+### Turning it on
 
-Write mode is on by default; nothing is written without a plan and an explicit approval in the chat. The Central API
-client needs a role that may change configuration. For a read-only server add to the `env` of `aruba-central` in
-`claude_desktop_config.json`:
+The server is read-only by default. `setup.sh --live` (or `setup.ps1 -Live`) asks whether to allow configuration
+changes and pins the server to the workspace of the credentials you enter. By hand, add to the `env` of
+`aruba-central` in `claude_desktop_config.json`:
 
 ```json
-"CENTRAL_WRITE_ENABLED": "0"
+"CENTRAL_WRITE_ENABLED": "1",
+"CENTRAL_EXPECTED_WORKSPACE": "<workspace id from central_whoami>"
 ```
 
-then quit Claude Desktop (Cmd+Q) and open it again.
+then quit Claude Desktop (Cmd+Q) and open it again. The Central API client also needs a role that may change
+configuration.
 
 ### Examples
 
@@ -405,8 +465,8 @@ Approving hub fix plans stays in the hub (dashboard or `APPROVE P-xxxx` in chat)
 - **Classic Central is not supported**; its tokens and APIs differ.
 - **HTTP mode:** `python server.py --http` runs the streamable HTTP transport (for use from another host). Put
   authentication and TLS in front of it for production.
-- **Tests:** `CENTRAL_MOCK=1 python selftest.py` (mock, includes plan → apply → rollback against an in-memory
-  configuration API; PowerShell: `$env:CENTRAL_MOCK="1"; python selftest.py`) or `python selftest.py --live` (needs the `CENTRAL_*` env).
+- **Tests:** `CENTRAL_MOCK=1 python selftest.py` (mock: plan → approval → apply, declined approval, stale plan,
+  rollback, write mode off, wrong workspace and approval through `approve.py`, against an in-memory configuration API; PowerShell: `$env:CENTRAL_MOCK="1"; python selftest.py`) or `python selftest.py --live` (needs the `CENTRAL_*` env).
 
 ## License
 

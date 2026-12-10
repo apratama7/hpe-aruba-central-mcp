@@ -1,6 +1,6 @@
-# HPE Networking MCP
+# hpen-mcp-server-apratama
 
-MCP servers for HPE Networking platforms: Aruba Central and Apstra.
+MCP servers for HPE Networking platforms (Aruba Central and Apstra), with guarded configuration changes.
 
 > **Disclaimer**
 > This is an independent, personal project. It is not an HPE product and is not
@@ -93,7 +93,7 @@ monitoring (read-only role) and for change windows (write role), and enable writ
 ## Quick setup (macOS)
 
 ```bash
-cd hpe-networking-mcp
+cd hpen-mcp-server-apratama
 ```
 ```bash
 bash setup.sh          # install + self-test + register with Claude Desktop (mock mode)
@@ -114,7 +114,7 @@ Then quit Claude Desktop (Cmd+Q) and open it again.
 From PowerShell in the project folder:
 
 ```powershell
-cd hpe-networking-mcp
+cd hpen-mcp-server-apratama
 ```
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\setup.ps1          # install + self-test + register (mock mode)
@@ -136,7 +136,7 @@ The manual steps below are only needed without `setup.sh` / `setup.ps1`.
 Requires Python 3.10+.
 
 ```bash
-cd hpe-networking-mcp
+cd hpen-mcp-server-apratama
 python3 -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
@@ -159,8 +159,8 @@ Open **Settings → Developer → Edit Config** and add (adjust the paths):
 {
   "mcpServers": {
     "aruba-central": {
-      "command": "/Users/you/hpe-networking-mcp/.venv/bin/python",
-      "args": ["/Users/you/hpe-networking-mcp/server.py"],
+      "command": "/Users/you/hpen-mcp-server-apratama/.venv/bin/python",
+      "args": ["/Users/you/hpen-mcp-server-apratama/server.py"],
       "env": {
         "CENTRAL_BASE_URL": "https://in1.api.central.arubanetworks.com",
         "CENTRAL_CLIENT_ID": "xxxxxxxx",
@@ -176,8 +176,8 @@ Open **Settings → Developer → Edit Config** and add (adjust the paths):
 {
   "mcpServers": {
     "aruba-central": {
-      "command": "C:\\Users\\you\\hpe-networking-mcp\\.venv\\Scripts\\python.exe",
-      "args": ["C:\\Users\\you\\hpe-networking-mcp\\server.py"],
+      "command": "C:\\Users\\you\\hpen-mcp-server-apratama\\.venv\\Scripts\\python.exe",
+      "args": ["C:\\Users\\you\\hpen-mcp-server-apratama\\server.py"],
       "env": {
         "CENTRAL_BASE_URL": "https://in1.api.central.arubanetworks.com",
         "CENTRAL_CLIENT_ID": "xxxxxxxx",
@@ -373,8 +373,8 @@ The model is the same as [pycentral](https://github.com/aruba/pycentral): New Ce
 With `approve.py`, Claude tells you the command when you ask it to apply:
 
 ```bash
-~/projects/hpe-networking-mcp/.venv/bin/python ~/projects/hpe-networking-mcp/approve.py            # list plans waiting
-~/projects/hpe-networking-mcp/.venv/bin/python ~/projects/hpe-networking-mcp/approve.py P-1A2B3C   # review and approve
+~/projects/hpen-mcp-server-apratama/.venv/bin/python ~/projects/hpen-mcp-server-apratama/approve.py            # list plans waiting
+~/projects/hpen-mcp-server-apratama/.venv/bin/python ~/projects/hpen-mcp-server-apratama/approve.py P-1A2B3C   # review and approve
 ```
 
 It prints the plan (steps, diffs, notes) and asks you to type the plan id. It refuses to run without a terminal, so a

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# HPE Networking MCP: set up the MCP servers of this repository for Claude Desktop (macOS).
+# hpen-mcp-server-apratama: set up the MCP servers of this repository for Claude Desktop (macOS).
 #
 # Usage (Aruba Central; "central" may be left out, so the older commands keep working):
 #   bash setup.sh [central]          -> install + register with Claude Desktop in MOCK mode (dummy data)

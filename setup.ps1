@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  HPE Networking MCP: set up the MCP servers of this repository for Claude Desktop (Windows).
+  hpen-mcp-server-apratama: set up the MCP servers of this repository for Claude Desktop (Windows).
 
 .DESCRIPTION
   Windows counterpart of setup.sh. The first argument picks the server: central (default), apstra or all.

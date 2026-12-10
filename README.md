@@ -1,5 +1,12 @@
 # Aruba Central MCP Server
 
+> **Disclaimer**
+> This is an independent, personal project. It is not an HPE product and is not
+> developed, endorsed, or supported by Hewlett Packard Enterprise. Use it at your
+> own risk, and test it in a lab workspace before pointing it at production.
+> HPE, Aruba, and HPE Aruba Networking Central are trademarks of Hewlett Packard
+> Enterprise and are used here only to describe compatibility.
+
 An MCP server for **HPE Aruba Networking Central (New Central on HPE GreenLake)**. It exposes the Central REST API
 as MCP tools so Claude (Claude Desktop, Claude Code or any MCP client) can query sites, devices, clients, alerts and
 events, troubleshoot with real-time stream data, and change configuration through an approval flow.
@@ -14,8 +21,6 @@ events, troubleshoot with real-time stream data, and change configuration throug
   There are no tools to reboot devices or disconnect clients.
 - **Streaming tools** (optional) need devices with an **Advanced** license; see *Streaming API*.
 - **Central Hub tools** (optional) read findings and fix plans from a Central Hub server; see *Central Hub*.
-
-> This is an independent project and is not affiliated with or endorsed by HPE.
 
 ## Tools
 
